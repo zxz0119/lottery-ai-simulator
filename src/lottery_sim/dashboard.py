@@ -27,7 +27,7 @@ from lottery_sim.history_db import (
     save_dashboard_config as _save_sqlite_dashboard_config,
     sync_recommendation_records,
 )
-from lottery_sim.issue_calendar import next_issue_from_latest_draw
+from lottery_sim.issue_calendar import next_issue_from_latest_draw, normalize_issue
 from lottery_sim.recommendation_tracking import RecommendationRecord, load_recommendation_records
 
 
@@ -87,6 +87,11 @@ HIT_SECTION_LABELS: Dict[str, Tuple[str, ...]] = {
     "pl3": ("号码",),
     "pl5": ("号码",),
 }
+
+DASHBOARD_PARAMETER_LIMITS = {"count": (1, 1000), "mlMinHistory": (1, 10000),
+              "mlMinTrain": (2, 20000), "mlTrainEpochs": (1, 200),
+              "mlBacktestLimit": (1, 1000), "mlBacktestEpochs": (1, 100),
+              "mlRetrainEvery": (1, 1000)}
 
 ACTION_HISTORY_FIELDS = (
     "created_at",
@@ -153,6 +158,7 @@ class DashboardGameAnalysis:
     sum_ranges: Tuple[DashboardRangeBucket, ...] = ()
     partition_trends: Tuple[DashboardPartitionTrend, ...] = ()
     candidate_scores: Tuple[DashboardCandidateScore, ...] = ()
+    latest_draw_numbers: str = ""
 
 
 @dataclass(frozen=True)
@@ -505,10 +511,7 @@ def _dashboard_daily_options(game_code: str, options: Dict[str, str]) -> List[st
         ("mlRetrainEvery", "-MlRetrainEvery", ""),
     ]
 
-    bounds = {"count": (1, 1000), "mlMinHistory": (1, 10000),
-              "mlMinTrain": (2, 20000), "mlTrainEpochs": (1, 200),
-              "mlBacktestLimit": (1, 1000), "mlBacktestEpochs": (1, 100),
-              "mlRetrainEvery": (1, 1000)}
+    bounds = DASHBOARD_PARAMETER_LIMITS
     command_options: List[str] = []
     for key, flag, default in option_specs:
         value = (options.get(key, "") or default).strip()
@@ -1002,7 +1005,7 @@ def _command_env() -> Dict[str, str]:
 
 
 def render_dashboard_html(model: DashboardModel) -> str:
-    from lottery_sim.dashboard_layout import render_workspace, layout_css, layout_js
+    from lottery_sim.dashboard_layout import render_workspace, layout_js
     return "\n".join([
         "<!doctype html>",
         "<html lang=\"zh-CN\">",
@@ -1012,12 +1015,10 @@ def render_dashboard_html(model: DashboardModel) -> str:
         "<title>彩票模拟分析仪表盘</title>",
         "<style>",
         _dashboard_css(),
-        layout_css(),
         "</style>",
         "</head>",
         "<body>",
         "<main class=\"shell\">",
-        _render_header(model),
         render_workspace(model),
         "</main>",
         "<script>",
@@ -1209,7 +1210,7 @@ def _load_dashboard_draw_dates(reports_path: Path, game_code: str) -> Dict[str, 
     path = _resolve_history_data_dir(reports_path) / Path(GAME_CSV_PATHS[game_code]).name
     if not path.exists():
         return {}
-    with path.open("r", encoding="utf-8", newline="") as f:
+    with path.open("r", encoding="utf-8-sig", newline="") as f:
         return {
             row.get("issue", ""): row.get("draw_date", "")
             for row in csv.DictReader(f)
@@ -1231,7 +1232,7 @@ def _load_dashboard_game_analysis(
         for label, _ in ANALYSIS_COLUMNS.get(game_code, ())
     }
     rows: List[Dict[str, str]] = []
-    with path.open("r", encoding="utf-8", newline="") as f:
+    with path.open("r", encoding="utf-8-sig", newline="") as f:
         for row in csv.DictReader(f):
             if not row.get("issue"):
                 continue
@@ -1253,7 +1254,7 @@ def _load_dashboard_game_analysis(
     ordered_rows = sorted(rows, key=lambda row: _issue_sort_value(row.get("issue", "")))
     omission_sections = tuple(
         DashboardAnalysisSection(
-            label=f"{label}遗漏排行",
+            label=label.replace("频率", "遗漏"),
             frequencies=_rank_number_omissions(game_code, label, column, ordered_rows, counter),
         )
         for label, column in ANALYSIS_COLUMNS.get(game_code, ())
@@ -1266,6 +1267,9 @@ def _load_dashboard_game_analysis(
         draw_count=len(rows),
         latest_issue=latest.get("issue", ""),
         latest_draw_date=latest.get("draw_date", ""),
+        latest_draw_numbers=" + ".join(
+            latest[column].strip() for _, column in ANALYSIS_COLUMNS[game_code] if latest.get(column)
+        ),
         sections=sections,
         omission_sections=omission_sections,
         sum_ranges=sum_ranges,
@@ -1437,13 +1441,15 @@ def _recommendation_target_draw_dates(
     game_code: str,
 ) -> Dict[str, str]:
     target_dates: Dict[str, str] = {}
+    dates_by_issue = {_issue_sort_value(key): date for key, date in draw_dates.items()}
     for record in records:
         if record.target_issue in target_dates:
             continue
-        if record.target_issue in draw_dates:
-            target_dates[record.target_issue] = draw_dates[record.target_issue]
+        drawn = dates_by_issue.get(_issue_sort_value(record.target_issue))
+        if drawn:
+            target_dates[record.target_issue] = drawn
             continue
-        history_date = draw_dates.get(record.history_until_issue, "")
+        history_date = dates_by_issue.get(_issue_sort_value(record.history_until_issue), "")
         if not history_date:
             target_dates[record.target_issue] = ""
             continue
@@ -1539,135 +1545,56 @@ def _recommendation_record_sort_key(record: RecommendationRecord) -> Tuple[int, 
 
 def _issue_sort_value(issue: str) -> int:
     digits = "".join(ch for ch in str(issue) if ch.isdigit())
-    return int(digits) if digits else -1
-
-
-def _render_header(model: DashboardModel) -> str:
-    available_games = sum(1 for game in model.games if any(game.reports.values()))
-    return f"""
-<header class="app-header">
-  <div>
-    <h1>彩票模拟分析仪表盘</h1>
-    <p>报告目录：{html.escape(str(model.reports_dir))}</p>
-  </div>
-  <dl class="header-metrics">
-    <div><dt>彩种</dt><dd>{available_games}</dd></div>
-    <div><dt>报告</dt><dd>{model.report_count}</dd></div>
-    <div><dt>更新时间</dt><dd>{html.escape(model.generated_at)}</dd></div>
-  </dl>
-</header>
-<section class="risk">风险提示：彩票具有强随机性，历史分析和候选号码只能用于模拟研究，不能保证命中。</section>
-""".strip()
-
-
-def _render_actions(games: Sequence[GameDashboard]) -> str:
-    tabs = "\n".join(
-        f"<button type=\"button\" class=\"game-action-tab{' active' if index == 0 else ''}\" data-game-tab=\"{html.escape(game.code)}\">{html.escape(game.name)}</button>"
-        for index, game in enumerate(games)
-    )
-    panes = "\n".join(_render_action_pane(game, index == 0) for index, game in enumerate(games))
-    return f"""
-<section class="actions">
-  <div class="action-head">
-    <h2>本地操作</h2>
-    <span>按彩种单独执行</span>
-  </div>
-  <nav class="game-action-tabs" aria-label="彩种操作">{tabs}</nav>
-  {panes}
-  <div class="action-log" id="action-log" hidden>
-    <div class="action-log-head">
-      <span id="action-status">就绪</span>
-      <div class="action-log-actions">
-        <button type="button" class="action-clear" id="refresh-dashboard-data" hidden>刷新页面数据</button>
-        <button type="button" class="action-clear" id="clear-action-output">关闭</button>
-      </div>
-    </div>
-    <p id="action-summary">等待操作</p>
-    <div class="progress-panel" id="progress-panel" hidden>
-      <div class="progress-head">
-        <span>任务进度</span>
-        <span id="progress-stage">准备执行</span>
-      </div>
-      <progress id="action-progress" max="100" value="0"></progress>
-      <div class="progress-meta">
-        <span id="progress-elapsed">已用时间：0秒</span>
-        <span id="progress-remaining">预计剩余：计算中</span>
-      </div>
-    </div>
-    <details id="action-details">
-      <summary>查看执行日志</summary>
-      <pre id="action-output" aria-live="polite"></pre>
-    </details>
-  </div>
-</section>
-""".strip()
-
-
-def _render_global_recommendation_history(games: Sequence[GameDashboard]) -> str:
-    batches = _recommendation_batches(games)
-    if not batches:
-        return """
-<details class="panel recommendation-history-global">
-  <summary class="recommendation-history-summary">
-    <strong>推荐历史记录</strong>
-    <span class="history-toggle history-toggle-closed">展开</span>
-    <span class="history-toggle history-toggle-open">收起</span>
-  </summary>
-  <p class="empty">暂无已保存推荐记录。</p>
-</details>
-""".strip()
-    rows = "\n".join(_render_recommendation_batch(batch) for batch in batches)
-    return f"""
-<details class="panel recommendation-history-global">
-  <summary class="recommendation-history-summary">
-    <strong>推荐历史记录</strong>
-    <span class="history-toggle history-toggle-closed">展开</span>
-    <span class="history-toggle history-toggle-open">收起</span>
-  </summary>
-  <p class="panel-note">按彩种、目标期和生成批次汇总；点开批次可查看当时每注推荐、开奖号码、奖级和奖金。</p>
-  <div class="recommendation-batches">{rows}</div>
-</details>
-""".strip()
+    try:
+        return normalize_issue(digits)
+    except ValueError:
+        return int(digits) if digits else -1
 
 
 def _render_backend_panel(model: DashboardModel) -> str:
     config = model.config
-    training_rows = _render_training_record_rows(model.training_records)
     return f"""
-<details class="panel backend-panel">
-  <summary class="recommendation-history-summary">
-    <strong>后台配置</strong>
-    <span>大模型、训练记录、AI总结和导出</span>
-  </summary>
-  <section class="backend-grid">
-    <form class="backend-card" id="llm-config-form">
-      <h3>大模型 API 配置</h3>
-      <p>OpenAI 兼容协议</p>
-      <label>Base URL<input name="llm_base_url" value="{html.escape(config.llm_base_url)}" placeholder="https://api.example.com/v1"></label>
-      <label>模型<input name="llm_model" list="llm-model-list" value="{html.escape(config.llm_model)}" placeholder="选择或手动填写模型 ID"></label><datalist id="llm-model-list"></datalist>
-      <label>API Key<input type="password" autocomplete="new-password" name="llm_api_key" value="" placeholder="{html.escape(config.llm_api_key_masked or '未配置')}"></label>
-      <div class="action-buttons"><button type="button" class="action-button" data-llm-action="models">获取模型</button><button type="button" class="action-button" data-llm-action="test">测试连接</button><button type="submit" class="action-button">保存配置</button></div>
-      <p class="panel-note" id="config-save-status" role="status" aria-live="polite">模型列表获取失败时，可以手动填写模型 ID。密钥留空保留已保存密钥。</p>
-    </form>
-    <section class="backend-card">
-      <h3>模型训练记录</h3>
-      <table><thead><tr><th>时间</th><th>彩种</th><th>动作</th><th>状态</th></tr></thead><tbody>{training_rows}</tbody></table>
-    </section>
-    <section class="backend-card">
-      <h3>AI 报告总结</h3>
-      <button type="button" class="action-button" data-llm-action="summary">生成总结</button><pre id="ai-summary-content">{html.escape(model.ai_summary)}</pre>
-    </section>
-    <section class="backend-card">
-      <h3>导出 CSV/HTML</h3>
-      <div class="export-actions">
-        <button type="button" class="action-button" data-export="csv">导出 CSV</button>
-        <button type="button" class="action-button" data-export="html">导出 HTML</button>
-      </div>
-      <p class="panel-note" id="export-status">导出文件会写入 reports/exports。</p>
-    </section>
+<nav class="subnav" aria-label="设置分组">
+  <button type="button" data-settings-tab="model" aria-pressed="true">大模型配置</button>
+  <button type="button" data-settings-tab="summary" aria-pressed="false">AI 总结</button>
+  <button type="button" data-settings-tab="training" aria-pressed="false">训练记录</button>
+  <button type="button" data-settings-tab="exports" aria-pressed="false">导出</button>
+</nav>
+<div class="panel backend-panel">
+  <form id="llm-config-form" data-settings-panel="model">
+    <h2>大模型配置</h2>
+    <p class="panel-note">用于生成文字总结。本地推荐无须配置，支持 OpenAI 兼容接口。</p>
+    <label>接口地址 · Base URL<input name="llm_base_url" value="{html.escape(config.llm_base_url)}" placeholder="https://api.example.com/v1"></label>
+    <label>密钥 · API Key<input type="password" autocomplete="new-password" name="llm_api_key" value="" placeholder="{html.escape(config.llm_api_key_masked or '未配置')}"></label>
+    <label>模型<input name="llm_model" list="llm-model-list" value="{html.escape(config.llm_model)}" placeholder="获取模型后选择，也可手动填写模型 ID"></label>
+    <datalist id="llm-model-list"></datalist>
+    <div class="inline-actions">
+      <button type="button" class="outline" data-llm-action="models">获取模型</button>
+      <button type="button" class="outline" data-llm-action="test">测试连接</button>
+      <button type="submit" class="primary">保存配置</button>
+    </div>
+  </form>
+  <section data-settings-panel="summary" hidden>
+    <header class="split"><h2>AI 报告总结</h2><button type="button" class="primary" data-llm-action="summary">生成总结</button></header>
+    <p class="panel-note">点击生成后才会将报告摘要发送至配置的接口。</p>
+    <pre id="ai-summary-content">{html.escape(model.ai_summary)}</pre>
   </section>
-</details>
-""".strip()
+  <p id="config-save-status" class="panel-note" role="status" aria-live="polite">密钥留空会保留已保存的密钥。</p>
+  <section data-settings-panel="training" hidden>
+    <h2>模型训练记录</h2>
+    <table><thead><tr><th>时间</th><th>彩种</th><th>动作</th><th>状态</th></tr></thead>
+    <tbody>{_render_training_record_rows(model.training_records)}</tbody></table>
+  </section>
+  <section data-settings-panel="exports" hidden>
+    <h2>导出本地文件</h2>
+    <p class="panel-note">CSV 包含各彩种汇总。HTML 保存可离线查阅的仪表盘。</p>
+    <div class="inline-actions">
+      <button type="button" class="outline" data-export="csv">导出 CSV</button>
+      <button type="button" class="outline" data-export="html">导出 HTML</button>
+    </div>
+    <p class="panel-note" id="export-status" role="status">文件保存在当前工作区的导出目录。</p>
+  </section>
+</div>""".strip()
 
 
 def _render_training_record_rows(records: Sequence[DashboardTrainingRecord]) -> str:
@@ -1720,97 +1647,48 @@ def _recommendation_batches(games: Sequence[GameDashboard]) -> Tuple[Recommendat
     ))
 
 
-def _render_recommendation_batch(batch: RecommendationBatchHistory) -> str:
-    status = "已开奖" if batch.pending_count == 0 and batch.checked_count else "待开奖"
-    detail_rows = "\n".join(_render_recommendation_batch_detail_row(record) for record in batch.records)
-    return f"""
-<details class="recommendation-batch" data-history-game="{html.escape(batch.game_code)}">
-  <summary>
-    <span>{html.escape(batch.game_name)}</span>
-    <span>目标期 {html.escape(batch.target_issue or '-')}</span>
-    <span>开奖 {html.escape(batch.target_draw_date or '-')}</span>
-    <span>生成 {html.escape(batch.generated_at or '-')}</span>
-    <span>候选 {batch.count}</span>
-    <span>{status}</span>
-    <span>中奖 {batch.winning_count}</span>
-    <span>模拟奖金（含估算） {_format_dashboard_amount(batch.payout)}</span>
-    <strong class="batch-toggle-text">展开明细</strong>
-  </summary>
-  <div class="batch-detail">
-    <div class="batch-id">批次：{html.escape(batch.run_id or '-')}</div>
-    <table>
-      <thead><tr><th>排名</th><th>策略</th><th>推荐号码</th><th>开奖号码</th><th>奖级/命中</th><th>命中明细</th><th>奖金</th><th>状态</th></tr></thead>
-      <tbody>{detail_rows}</tbody>
-    </table>
-  </div>
-</details>
-""".strip()
-
-
-def _render_recommendation_batch_detail_row(record: RecommendationRecord) -> str:
-    status = "已开奖" if record.status == "checked" else "待开奖"
-    prize = record.prize_level or ("待开奖" if record.status == "pending" else "未中奖")
-    hit_detail = _render_hit_detail(record)
-    return (
-        "<tr>"
-        f"<td>{html.escape(str(record.rank))}</td>"
-        f"<td>{html.escape(record.strategy_name)}</td>"
-        f"<td>{html.escape(record.numbers)}</td>"
-        f"<td>{html.escape(record.draw_numbers or '-')}</td>"
-        f"<td>{html.escape(prize)}</td>"
-        f"<td>{hit_detail}</td>"
-        f"<td>{_format_dashboard_amount(record.payout)} <small>{html.escape(PAYOUT_BASIS_LABELS.get(record.payout_basis, '估算')) if record.status == 'checked' else ''}</small></td>"
-        f"<td>{status}</td>"
-        "</tr>"
-    )
-
-
-def _render_action_pane(game: GameDashboard, active: bool) -> str:
-    ml_controls = _render_ml_controls(game)
-    return f"""
-<div class="game-action-pane{' active' if active else ''}" data-game-pane="{html.escape(game.code)}">
-  {ml_controls}
-  <div class="action-buttons">
-    <button type="button" class="action-button" data-action="update-data" data-game="{html.escape(game.code)}">更新开奖数据</button>
-    <button type="button" class="action-button" data-action="generate" data-game="{html.escape(game.code)}">生成推荐报告</button>
-    <button type="button" class="action-button primary" data-action="daily" data-game="{html.escape(game.code)}">更新并生成推荐</button>
-  </div>
-</div>
-""".strip()
-
-
 def _render_ml_controls(game: GameDashboard) -> str:
-    ml_name = _ml_display_name(game)
-    position_controls = ""
-    maxima = {"3d": (10,)*3, "pl3": (10,)*3, "pl5": (10,)*5, "qxc": (10,)*6+(15,)}.get(game.code)
+    basic = [
+        ("候选数量", "count", "10", "生成多少组号码，每次最多 1000 组。"),
+        ("回测期数", "mlBacktestLimit", "30", "用最近多少期检验历史表现，期数越多耗时越长。"),
+    ]
+    training = [
+        ("特征最小历史", "mlMinHistory", "30", "构造训练特征所需的最少历史期数。"),
+        ("首次回测训练历史", "mlMinTrain", "200", "第一次回测前保留的训练期数。"),
+        ("训练轮数", "mlTrainEpochs", "8", "训练模型的迭代次数。"),
+        ("回测训练轮数", "mlBacktestEpochs", "3", "回测中每次训练的迭代次数。"),
+        ("重训间隔", "mlRetrainEvery", "10", "回测时每隔多少期重新训练。"),
+    ]
+    pages = [("basic", "基础设置", '<div class="param-grid">' + _render_param_fields(basic) +
+              '</div>' + _render_ml_context(game))]
+    maxima = {"3d": (10,) * 3, "pl3": (10,) * 3, "pl5": (10,) * 5, "qxc": (10,) * 6 + (15,)}.get(game.code)
     if maxima:
-        fields = "".join(f'<label class="param-field">第{index+1}位候选个数<input type="number" min="1" max="{maximum}" value="2" data-position-count></label>' for index, maximum in enumerate(maxima))
-        position_controls = f'<details class="advanced-params"><summary>每位选择多个号码</summary><label><input type="checkbox" data-position-enable>启用位组合</label><div class="param-grid">{fields}</div><label>生成方式<select data-combination-mode><option value="top">按评分选前N注</option><option value="full">生成全部组合</option></select></label><p data-combination-preview role="status" aria-live="polite"></p><p>全部组合最多1000注；前N注使用上方候选数量。每注2元，组合数不代表中奖概率。</p></details>'
-    basic_controls = [
-        ("候选数量", "count", "10", "生成几组候选号码。日常看 5-10 组就够，多了只会增加选择负担。"),
-        ("回测期数", "mlBacktestLimit", "30", "用最近多少期历史做模拟验证。越大越慢，但更能看长期表现。"),
-    ]
-    advanced_controls = [
-        ("特征最小历史", "mlMinHistory", "30", "构造机器学习特征前至少需要多少期历史。它不是只训练30期，而是限制最早可用训练样本。"),
-        ("首次回测训练历史", "mlMinTrain", "200", "滚动回测开始前至少保留多少期用于训练。回测每一期都会使用目标期之前的可用历史。"),
-        ("训练轮数", "mlTrainEpochs", "8", "模型学习历史规律的迭代次数。越大越慢，不代表越准。"),
-        ("回测训练轮数", "mlBacktestEpochs", "3", "回测过程中每次重新训练模型的轮数。日常可以低一点，加快速度。"),
-        ("重训间隔", "mlRetrainEvery", "10", "回测时隔多少期重新训练一次模型。数值小更贴近实时训练，但更慢。"),
-    ]
-    return f"""
-<section class="param-panel">
-  <div class="param-title">{html.escape(ml_name)}机器学习参数</div>
-  <p>机器学习参数只影响模拟候选和回测速度，不代表提高中奖概率。</p>
-  <p class="panel-note">回测期数改成35后，需要点“生成推荐报告”或“更新并生成推荐”重新生成机器学习回测；只点“更新开奖数据”只抓新开奖，不会重算回测。</p>
-  {_render_ml_context(game)}
-  <div class="basic-param-grid">{_render_param_fields(basic_controls)}</div>
-  {position_controls}
-  <details class="advanced-params">
-    <summary>高级机器学习参数</summary>
-    <div class="param-grid">{_render_param_fields(advanced_controls)}</div>
-  </details>
-</section>
-""".strip()
+        labels = ("万位", "千位", "百位", "十位", "个位")[-len(maxima):]
+        if game.code == "qxc":
+            labels = tuple(f"第{i}位" for i in range(1, 7)) + ("特别号",)
+        fields = "".join(
+            f'<label class="param-field">{label}候选个数<input type="number" required min="1" max="{maximum}" value="2" data-position-count></label>'
+            for label, maximum in zip(labels, maxima)
+        )
+        pages.append(("positions", "位组合", f"""
+        <label class="position-toggle"><input type="checkbox" data-position-enable>每位选择多个号码</label>
+        <div class="param-grid positions">{fields}</div>
+        <label class="mode-field">生成方式<select data-combination-mode>
+          <option value="top">按评分取前 N 组</option><option value="full">生成全部组合</option>
+        </select></label>
+        <p data-combination-preview role="status"></p>
+        <button type="button" class="link" data-fit-count hidden></button>
+        <p class="panel-note">N 为基础设置中的候选数量。全部组合最多 1000 组，组合数量不代表中奖概率。</p>"""))
+    pages.append(("training", "训练参数", '<div class="param-grid">' + _render_param_fields(training) + '</div>'))
+    tabs = "".join(
+        f'<button type="button" data-param-tab="{key}" aria-pressed="{"true" if index == 0 else "false"}">{label}</button>'
+        for index, (key, label, _) in enumerate(pages)
+    )
+    panels = "".join(
+        f'<div data-param-panel="{key}"{"" if index == 0 else " hidden"}>{markup}</div>'
+        for index, (key, _, markup) in enumerate(pages)
+    )
+    return f'<nav class="subnav" aria-label="参数分组">{tabs}</nav>{panels}'
 
 
 def _render_param_fields(controls: Sequence[Tuple[str, str, str, str]]) -> str:
@@ -1818,7 +1696,7 @@ def _render_param_fields(controls: Sequence[Tuple[str, str, str, str]]) -> str:
         f"""
 <label class="param-field">
   <span class="param-label">{html.escape(label)}</span>
-  <input type="number" min="1" name="{html.escape(name)}" value="{html.escape(value)}" data-action-param="{html.escape(name)}">
+  <input type="number" required min="{DASHBOARD_PARAMETER_LIMITS[name][0]}" max="{DASHBOARD_PARAMETER_LIMITS[name][1]}" name="{html.escape(name)}" value="{html.escape(value)}" data-action-param="{html.escape(name)}">
   <span class="param-desc">{html.escape(help_text)}</span>
 </label>
 """.strip()
@@ -1922,21 +1800,20 @@ def _render_game_analysis(game: GameDashboard) -> str:
     else:
         sections = "".join(_render_analysis_section(section) for section in analysis.sections)
         omissions = "".join(_render_analysis_section(section) for section in analysis.omission_sections)
+        scores = _render_candidate_score_table(analysis.candidate_scores) or '<p class="empty">生成候选号码后可在这里查看评分解释。</p>'
         content = f"""
-<section class="panel">
-  <h2>{html.escape(game.name)} 历史号码分析</h2>
-  <p class="panel-note">基于本地 normalized CSV 统计，只描述历史出现频率，不代表未来概率。</p>
-  <dl class="analysis-metrics">
-    <div><dt>统计期数</dt><dd>{analysis.draw_count}</dd></div>
-    <div><dt>最新期号</dt><dd>{html.escape(analysis.latest_issue or '-')}</dd></div>
-    <div><dt>最新日期</dt><dd>{html.escape(analysis.latest_draw_date or '-')}</dd></div>
-  </dl>
-  <div class="analysis-grid">{sections}</div>
-  <h3 class="analysis-subtitle">遗漏排行</h3>
-  <div class="analysis-grid">{omissions}</div>
-  {_render_sum_ranges(analysis.sum_ranges)}
-  {_render_partition_trends(analysis.partition_trends)}
-  {_render_candidate_score_table(analysis.candidate_scores)}
+<section class="panel analysis-panel">
+  <header class="split">
+    <h2>{html.escape(game.name)} · 历史分析</h2>
+    <p class="sample-count">统计 {analysis.draw_count:,} 期　·　截至第 {html.escape(analysis.latest_issue)} 期</p>
+  </header>
+  <div class="analysis-grid" data-insight-panel="frequency">{sections}</div>
+  <div class="analysis-grid" data-insight-panel="omission" hidden>{omissions}</div>
+  <div class="analysis-grid" data-insight-panel="ranges" hidden>
+    {_render_sum_ranges(analysis.sum_ranges)}
+    {_render_partition_trends(analysis.partition_trends)}
+  </div>
+  <div data-insight-panel="scores" hidden>{scores}</div>
 </section>
 """.strip()
     return f"<section class=\"view\" data-view=\"analysis-{html.escape(game.code)}\">{content}</section>"
@@ -2027,7 +1904,7 @@ def _render_candidate_groups(game: GameDashboard) -> str:
     primary = _primary_candidates(game)
     reference = [candidate for candidate in game.candidates if candidate not in primary and "随机" not in candidate.strategy]
     sections = [
-        _render_candidate_table(game, "主推荐", primary[:3], "优先查看这一组，其他策略只作为参考。"),
+        _render_candidate_table(game, "主推荐", primary, "优先查看这一组，其他策略只作为参考。"),
         _render_candidate_table(game, "参考候选", reference, "热号、冷号、遗漏和机器学习候选用于对比。随机基线已从候选展示中隐藏。"),
     ]
     return "".join(sections)
@@ -2123,9 +2000,9 @@ def _recommendation_hit_detail(record: RecommendationRecord) -> Optional[Tuple[s
     miss_sections: List[str] = []
     for index, predicted in enumerate(prediction_sections):
         actual = draw_sections[index] if index < len(draw_sections) else ()
-        actual_set = set(actual)
-        hits = tuple(number for number in predicted if number in actual_set)
-        misses = tuple(number for number in predicted if number not in actual_set)
+        matched = _matched_indices(record.game_code, predicted, actual)
+        hits = tuple(number for i, number in enumerate(predicted) if i in matched)
+        misses = tuple(number for i, number in enumerate(predicted) if i not in matched)
         label = labels[index] if index < len(labels) else "号码"
         summaries.append(f"{label} {len(hits)}/{len(predicted)}")
         hit_sections.append(" ".join(hits))
@@ -2138,6 +2015,18 @@ def _recommendation_hit_detail(record: RecommendationRecord) -> Optional[Tuple[s
     )
 
 
+def _matched_indices(game_code: str, predicted: Sequence[str], actual: Sequence[str]) -> set:
+    """Compare direct picks by position, and set-based games within their own zone."""
+    def comparable(token):
+        return int(token) if token.isascii() and token.isdigit() and len(token) <= 3 else token
+
+    draw = tuple(map(comparable, actual))
+    if game_code in {"3d", "pl3", "pl5", "qxc"}:
+        return {index for index, (pick, number) in enumerate(zip(predicted, draw))
+                if comparable(pick) == number}
+    return {index for index, pick in enumerate(predicted) if comparable(pick) in draw}
+
+
 def _qlc_hit_detail(record: RecommendationRecord) -> Optional[Tuple[str, str, str]]:
     predicted = _split_plain_numbers(record.numbers)
     draw_sections = _split_number_sections(record.game_code, record.draw_numbers)
@@ -2146,10 +2035,11 @@ def _qlc_hit_detail(record: RecommendationRecord) -> Optional[Tuple[str, str, st
 
     basic = draw_sections[0] if draw_sections else ()
     special = draw_sections[1][0] if len(draw_sections) > 1 and draw_sections[1] else ""
-    basic_set = set(basic)
-    basic_hits = tuple(number for number in predicted if number in basic_set)
-    special_hits = (special,) if special and special in predicted else ()
-    misses = tuple(number for number in predicted if number not in basic_set and number != special)
+    basic_match = _matched_indices("qlc", predicted, basic)
+    special_match = _matched_indices("qlc", predicted, (special,)) if special else set()
+    basic_hits = tuple(number for i, number in enumerate(predicted) if i in basic_match)
+    special_hits = (special,) if special_match else ()
+    misses = tuple(number for i, number in enumerate(predicted) if i not in basic_match | special_match)
     return (
         f"基本号 {len(basic_hits)}/{len(predicted)}，特别号 {len(special_hits)}/1",
         _join_number_sections((" ".join(basic_hits), " ".join(special_hits))) or "无",
@@ -2162,7 +2052,8 @@ def _split_number_sections(game_code: str, value: str) -> Tuple[Tuple[str, ...],
     if not text:
         return ()
     if "+" in text:
-        return tuple(_split_plain_numbers(part) for part in text.split("+"))
+        return tuple(_split_plain_numbers(part, compact_digits=game_code == "qxc" and index == 0)
+                     for index, part in enumerate(text.split("+")))
     return (_split_plain_numbers(text, compact_digits=game_code in {"3d", "pl3", "pl5"}),)
 
 
@@ -2276,14 +2167,23 @@ def _filter_summary_for_game(summary_text: str, game: GameDashboard) -> str:
     if table_start < 0:
         names = SUMMARY_GAME_ALIASES.get(game.code, (game.name,))
         return summary_text if any(name in summary_text for name in names) else ""
-    scoped = ["推荐长期表现汇总"] + [line for line in lines[:table_start] if line.startswith(("统计口径", "奖金口径"))] + ["", lines[table_start]]
+    scoped = ["推荐长期表现汇总"] + [line for line in lines[:table_start] if line.startswith("统计口径")] + ["", lines[table_start]]
     if table_start + 1 < len(lines):
         scoped.append(lines[table_start + 1])
+    game_rows = []
     for line in lines[table_start + 2:]:
         first_cell = line.split("|", 1)[0].strip()
         if _summary_row_belongs_to_game(first_cell, game):
-            scoped.append(line)
-    return "\n".join(scoped) if len(scoped) > 4 else ""
+            game_rows.append(line)
+    if not game_rows:
+        return ""
+    if game.recent_recommendations:
+        from lottery_sim.draw_metadata import payout_basis_summary
+        from lottery_sim.recommendation_store import unique_recommendation_records
+        scoped.insert(1, payout_basis_summary(
+            r for r in unique_recommendation_records(game.recent_recommendations) if r.status == "checked"
+        ))
+    return "\n".join(scoped + game_rows)
 
 
 def _summary_row_belongs_to_game(first_cell: str, game: GameDashboard) -> bool:
@@ -2484,895 +2384,10 @@ def _make_dashboard_handler(reports_dir: Path, repo_root: Path):
 
 
 def _dashboard_css() -> str:
-    return """
-:root {
-  --bg: #f7f8fa;
-  --surface: #ffffff;
-  --surface-2: #f2f4f7;
-  --text: #1f2937;
-  --muted: #667085;
-  --line: #e4e7ec;
-  --blue: #2563eb;
-  --green: #087443;
-  --amber: #b54708;
-  --rose: #b42318;
-}
-* { box-sizing: border-box; }
-body {
-  margin: 0;
-  background: var(--bg);
-  color: var(--text);
-  font-family: "Microsoft YaHei", "Segoe UI", Arial, sans-serif;
-  line-height: 1.5;
-}
-.shell {
-  width: min(1280px, 100%);
-  margin: 0 auto;
-  padding: 20px;
-}
-.app-header {
-  display: flex;
-  justify-content: space-between;
-  gap: 18px;
-  align-items: center;
-  padding: 14px 0;
-  border-bottom: 1px solid var(--line);
-}
-h1, h2, p { margin: 0; }
-h1 { font-size: 22px; font-weight: 700; }
-h2 { font-size: 18px; font-weight: 700; }
-.app-header p, .empty { color: var(--muted); margin-top: 4px; }
-.header-metrics {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(88px, auto));
-  gap: 8px;
-  margin: 0;
-}
-.header-metrics div, .metric-row div {
-  border: 1px solid var(--line);
-  background: var(--surface);
-  border-radius: 6px;
-  padding: 8px 10px;
-}
-dt { color: var(--muted); font-size: 12px; }
-dd { margin: 0; font-size: 16px; font-weight: 700; }
-.risk {
-  margin: 12px 0;
-  padding: 9px 10px;
-  border: 1px solid #fecdca;
-  border-radius: 6px;
-  background: #fffbfa;
-  color: #7a271a;
-}
-.actions {
-  background: var(--surface);
-  border: 1px solid var(--line);
-  border-radius: 6px;
-  padding: 14px;
-  margin: 12px 0;
-}
-.section-head {
-  display: flex;
-  justify-content: space-between;
-  gap: 12px;
-  align-items: center;
-  margin-bottom: 10px;
-}
-.section-head span {
-  color: var(--muted);
-  font-size: 13px;
-}
-.action-head {
-  display: flex;
-  justify-content: space-between;
-  gap: 12px;
-  align-items: center;
-}
-.action-head span {
-  color: var(--muted);
-  font-size: 13px;
-}
-#action-status {
-  color: var(--muted);
-  font-weight: 700;
-}
-#action-status.running { color: var(--amber); }
-#action-status.ok { color: var(--green); }
-#action-status.error { color: var(--rose); }
-.action-buttons {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-  margin-top: 12px;
-}
-.game-action-tabs {
-  display: flex;
-  gap: 6px;
-  overflow-x: auto;
-  margin-top: 12px;
-  border-bottom: 1px solid var(--line);
-}
-.game-action-tab {
-  appearance: none;
-  border: 0;
-  background: transparent;
-  color: var(--muted);
-  cursor: pointer;
-  padding: 9px 10px;
-  font: inherit;
-  border-bottom: 3px solid transparent;
-  white-space: nowrap;
-}
-.game-action-tab.active {
-  color: var(--blue);
-  border-color: var(--blue);
-  font-weight: 700;
-}
-.game-action-pane { display: none; }
-.game-action-pane.active { display: block; }
-.param-panel {
-  margin-top: 12px;
-  border: 1px solid var(--line);
-  background: #fbfcfe;
-  border-radius: 8px;
-  padding: 12px;
-}
-.param-title {
-  font-weight: 700;
-  margin-bottom: 4px;
-}
-.param-panel p, .panel-note {
-  color: var(--muted);
-  margin: 4px 0 0;
-  font-size: 13px;
-}
-.ml-context {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
-  gap: 8px;
-  margin: 10px 0 0;
-}
-.ml-context div {
-  border: 1px solid var(--line);
-  border-radius: 8px;
-  background: var(--surface);
-  padding: 8px 10px;
-}
-.ml-context dd {
-  font-size: 16px;
-}
-.basic-param-grid,
-.param-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
-  gap: 10px;
-  margin-top: 10px;
-}
-.param-field {
-  display: grid;
-  gap: 5px;
-  color: var(--text);
-  font-size: 13px;
-}
-.param-label {
-  display: flex;
-  align-items: center;
-  gap: 5px;
-  min-width: 0;
-  font-weight: 700;
-}
-.param-field input {
-  width: 100%;
-  border: 1px solid var(--line);
-  border-radius: 8px;
-  padding: 8px 9px;
-  font: inherit;
-}
-.param-desc {
-  color: var(--muted);
-  font-size: 12px;
-  line-height: 1.4;
-}
-.advanced-params {
-  margin-top: 10px;
-  border: 1px solid var(--line);
-  border-radius: 8px;
-  background: var(--surface);
-  padding: 8px 10px;
-}
-.advanced-params summary {
-  color: var(--muted);
-  cursor: pointer;
-  font-weight: 700;
-}
-.lottery-tabs {
-  display: flex;
-  gap: 6px;
-  overflow-x: auto;
-  margin: 18px 0 10px;
-  border-bottom: 1px solid var(--line);
-}
-.lottery-tab {
-  appearance: none;
-  border: 0;
-  background: transparent;
-  color: var(--muted);
-  cursor: pointer;
-  padding: 10px 12px;
-  font: inherit;
-  border-bottom: 3px solid transparent;
-  white-space: nowrap;
-}
-.lottery-tab.active {
-  color: var(--green);
-  border-color: var(--green);
-  font-weight: 700;
-}
-.lottery-pane { display: none; }
-.lottery-pane.active { display: block; }
-.action-button {
-  appearance: none;
-  border: 1px solid var(--line);
-  background: var(--surface-2);
-  color: var(--text);
-  cursor: pointer;
-  border-radius: 8px;
-  padding: 9px 12px;
-  font: inherit;
-  font-weight: 700;
-}
-.action-button.primary {
-  background: var(--blue);
-  border-color: var(--blue);
-  color: #fff;
-}
-.action-button:disabled {
-  cursor: wait;
-  opacity: 0.65;
-}
-#action-output {
-  min-height: 82px;
-}
-.action-log {
-  margin-top: 12px;
-  border: 1px solid var(--line);
-  border-radius: 8px;
-  background: var(--surface-2);
-  padding: 10px;
-}
-.action-log-head {
-  display: flex;
-  justify-content: space-between;
-  gap: 10px;
-  align-items: center;
-}
-.action-log-actions {
-  display: flex;
-  gap: 6px;
-  flex-wrap: wrap;
-  justify-content: flex-end;
-}
-.action-clear {
-  appearance: none;
-  border: 1px solid var(--line);
-  background: var(--surface);
-  border-radius: 8px;
-  cursor: pointer;
-  padding: 5px 9px;
-  font: inherit;
-}
-#action-summary {
-  margin-top: 6px;
-  color: var(--text);
-}
-.progress-panel {
-  margin-top: 10px;
-  border: 1px solid var(--line);
-  border-radius: 8px;
-  background: var(--surface);
-  padding: 10px;
-}
-.progress-head,
-.progress-meta {
-  display: flex;
-  justify-content: space-between;
-  gap: 10px;
-  color: var(--muted);
-  font-size: 13px;
-}
-.progress-head span:first-child {
-  color: var(--text);
-  font-weight: 700;
-}
-#action-progress {
-  width: 100%;
-  height: 12px;
-  margin: 8px 0;
-  accent-color: var(--green);
-}
-#action-details {
-  margin-top: 8px;
-}
-.recommendation-history-global {
-  margin-top: 12px;
-}
-.recommendation-history-summary {
-  display: flex;
-  justify-content: space-between;
-  gap: 12px;
-  align-items: center;
-  cursor: pointer;
-  list-style: none;
-}
-.recommendation-history-summary::-webkit-details-marker {
-  display: none;
-}
-.recommendation-history-summary strong {
-  font-size: 18px;
-}
-.history-toggle {
-  border: 1px solid #bfdbfe;
-  border-radius: 999px;
-  color: var(--blue);
-  background: #eff6ff;
-  padding: 4px 10px;
-  font-size: 13px;
-  white-space: nowrap;
-}
-.history-toggle-open {
-  display: none;
-}
-.recommendation-history-global[open] .history-toggle-open {
-  display: inline-block;
-}
-.recommendation-history-global[open] .history-toggle-closed {
-  display: none;
-}
-.recommendation-batches {
-  display: grid;
-  gap: 8px;
-  margin-top: 10px;
-}
-.backend-panel {
-  margin-bottom: 14px;
-}
-.backend-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
-  gap: 12px;
-  margin-top: 12px;
-}
-.backend-card {
-  border: 1px solid var(--line);
-  border-radius: 8px;
-  padding: 12px;
-  background: #fff;
-}
-.backend-card h3 {
-  margin: 0 0 10px;
-  font-size: 15px;
-}
-.backend-card label {
-  display: grid;
-  gap: 5px;
-  margin-bottom: 8px;
-  color: var(--muted);
-  font-size: 13px;
-}
-.backend-card input {
-  width: 100%;
-  border: 1px solid var(--line);
-  border-radius: 8px;
-  padding: 8px 10px;
-  color: var(--text);
-}
-.export-actions {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-}
-.recommendation-batch {
-  border: 1px solid var(--line);
-  border-radius: 8px;
-  background: var(--surface);
-  overflow: hidden;
-}
-.recommendation-batch summary {
-  display: grid;
-  grid-template-columns: 1.1fr 0.9fr 0.9fr 1.2fr repeat(5, auto);
-  gap: 8px;
-  align-items: center;
-  padding: 10px 12px;
-  cursor: pointer;
-  list-style: none;
-}
-.recommendation-batch summary::-webkit-details-marker {
-  display: none;
-}
-.recommendation-batch summary span {
-  color: var(--muted);
-  font-size: 13px;
-}
-.recommendation-batch summary span:first-child {
-  color: var(--text);
-  font-weight: 700;
-}
-.recommendation-batch summary strong,
-.batch-toggle-text {
-  color: var(--blue);
-  font-size: 13px;
-  white-space: nowrap;
-}
-.batch-toggle-text {
-  border: 1px solid #bfdbfe;
-  border-radius: 999px;
-  padding: 4px 8px;
-  background: #eff6ff;
-  text-align: center;
-}
-.batch-detail {
-  border-top: 1px solid var(--line);
-  padding: 10px 12px 12px;
-  overflow-x: auto;
-}
-.batch-id {
-  color: var(--muted);
-  font-size: 13px;
-}
-.tabs {
-  display: flex;
-  gap: 6px;
-  margin: 18px 0;
-  border-bottom: 1px solid var(--line);
-}
-.tab {
-  appearance: none;
-  border: 0;
-  background: transparent;
-  color: var(--muted);
-  cursor: pointer;
-  padding: 10px 12px;
-  font: inherit;
-  border-bottom: 3px solid transparent;
-}
-.tab.active {
-  color: var(--blue);
-  border-color: var(--blue);
-  font-weight: 700;
-}
-.view { display: none; }
-.view.active { display: block; }
-.game-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
-  gap: 12px;
-}
-.game-card, .panel {
-  background: var(--surface);
-  border: 1px solid var(--line);
-  border-radius: 8px;
-  padding: 16px;
-}
-.game-card-head {
-  display: flex;
-  justify-content: space-between;
-  gap: 12px;
-  align-items: center;
-  margin-bottom: 14px;
-}
-.game-card-head span {
-  color: var(--muted);
-  font-weight: 700;
-}
-.metric-row {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(118px, 1fr));
-  gap: 8px;
-}
-.metric-note {
-  color: var(--muted);
-  font-size: 12px;
-  margin-top: 8px;
-}
-.candidate-strip {
-  margin-top: 12px;
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  padding: 10px 0 0;
-  border-top: 1px solid var(--line);
-}
-.candidate-strip small { color: var(--muted); }
-.candidate-strip strong { font-size: 22px; color: var(--green); }
-.panel { margin-bottom: 12px; }
-.analysis-metrics {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(130px, 1fr));
-  gap: 8px;
-  margin: 12px 0;
-}
-.analysis-metrics div {
-  border: 1px solid var(--line);
-  border-radius: 8px;
-  background: #fbfcfe;
-  padding: 8px 10px;
-}
-.analysis-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
-  gap: 12px;
-}
-.analysis-subtitle {
-  margin: 18px 0 10px;
-}
-.analysis-section {
-  border: 1px solid var(--line);
-  border-radius: 8px;
-  padding: 12px;
-  background: var(--surface);
-}
-.analysis-wide {
-  margin-top: 12px;
-}
-.analysis-section h3 {
-  margin: 0 0 10px;
-  font-size: 15px;
-}
-.frequency-list {
-  display: grid;
-  gap: 8px;
-}
-.frequency-item {
-  display: grid;
-  grid-template-columns: 42px minmax(90px, 1fr) 48px;
-  gap: 8px;
-  align-items: center;
-  font-size: 13px;
-}
-.number-pill {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  min-width: 34px;
-  border-radius: 999px;
-  border: 1px solid #bfdbfe;
-  background: #eff6ff;
-  color: var(--blue);
-  font-weight: 700;
-  padding: 3px 7px;
-}
-.frequency-bar {
-  height: 8px;
-  border-radius: 999px;
-  background: var(--surface-2);
-  overflow: hidden;
-}
-.frequency-bar i {
-  display: block;
-  height: 100%;
-  border-radius: inherit;
-  background: var(--green);
-}
-.frequency-count {
-  color: var(--muted);
-  text-align: right;
-  white-space: nowrap;
-}
-.hit-detail {
-  display: grid;
-  gap: 2px;
-  min-width: 150px;
-  color: var(--muted);
-  font-size: 12px;
-}
-.hit-detail strong {
-  color: var(--text);
-  font-size: 12px;
-}
-table {
-  width: 100%;
-  border-collapse: collapse;
-  margin-top: 10px;
-}
-th, td {
-  border-bottom: 1px solid var(--line);
-  padding: 9px 8px;
-  text-align: left;
-  vertical-align: top;
-}
-th { color: var(--muted); font-size: 13px; }
-pre {
-  margin: 10px 0 0;
-  overflow: auto;
-  white-space: pre-wrap;
-  background: #101828;
-  color: #eef4ff;
-  border-radius: 8px;
-  padding: 14px;
-  font-family: Consolas, "Microsoft YaHei", monospace;
-  font-size: 13px;
-}
-@media (max-width: 760px) {
-  .shell { padding: 14px; }
-  .app-header { display: block; }
-  .header-metrics { grid-template-columns: 1fr; margin-top: 12px; }
-  .section-head { display: block; }
-  .tabs { overflow-x: auto; }
-  .metric-row { grid-template-columns: 1fr; }
-  .action-head { display: block; }
-  .action-buttons { display: grid; }
-  .action-button { width: 100%; }
-  .progress-head, .progress-meta { display: grid; gap: 4px; }
-  .recommendation-batch summary { grid-template-columns: 1fr; }
-  .basic-param-grid, .param-grid { grid-template-columns: 1fr; }
-  .param-label { align-items: flex-start; justify-content: space-between; }
-  .candidate-strip { align-items: flex-start; flex-direction: column; gap: 4px; }
-  .candidate-strip strong { font-size: 18px; overflow-wrap: anywhere; }
-  .panel { overflow-x: auto; }
-  table { min-width: 560px; }
-  pre { font-size: 12px; }
-}
-""".strip()
+    from lottery_sim.dashboard_layout import asset
+    return asset("dashboard.css")
 
 
 def _dashboard_js() -> str:
-    return "\n".join([
-        """
-const tabs = document.querySelectorAll('.tab');
-tabs.forEach((tab) => {
-  tab.addEventListener('click', () => {
-    const target = tab.dataset.target;
-    const scope = tab.closest('[data-lottery-pane]') || document;
-    scope.querySelectorAll('.tab').forEach((item) => item.classList.toggle('active', item === tab));
-    scope.querySelectorAll('.view').forEach((view) => view.classList.toggle('active', view.dataset.view === target));
-  });
-});
-const lotteryTabs = document.querySelectorAll('[data-lottery-tab]');
-const lotteryPanes = document.querySelectorAll('[data-lottery-pane]');
-lotteryTabs.forEach((tab) => {
-  tab.addEventListener('click', () => {
-    const game = tab.dataset.lotteryTab;
-    lotteryTabs.forEach((item) => item.classList.toggle('active', item === tab));
-    lotteryPanes.forEach((pane) => pane.classList.toggle('active', pane.dataset.lotteryPane === game));
-  });
-});
-const actionButtons = document.querySelectorAll('[data-action]');
-const actionLog = document.getElementById('action-log');
-const actionStatus = document.getElementById('action-status');
-const actionSummary = document.getElementById('action-summary');
-const actionOutput = document.getElementById('action-output');
-const actionDetails = document.getElementById('action-details');
-const clearActionOutput = document.getElementById('clear-action-output');
-const refreshDashboardData = document.getElementById('refresh-dashboard-data');
-const progressPanel = document.getElementById('progress-panel');
-const progressStage = document.getElementById('progress-stage');
-const actionProgress = document.getElementById('action-progress');
-const progressElapsed = document.getElementById('progress-elapsed');
-const progressRemaining = document.getElementById('progress-remaining');
-const gameActionTabs = document.querySelectorAll('[data-game-tab]');
-const gameActionPanes = document.querySelectorAll('[data-game-pane]');
-const recommendationBatches = document.querySelectorAll('.recommendation-batch');
-const llmConfigForm = document.getElementById('llm-config-form');
-const configSaveStatus = document.getElementById('config-save-status');
-const exportStatus = document.getElementById('export-status');
-let actionInFlight = false;
-function setActionState(label, className) {
-  actionStatus.textContent = label;
-  actionStatus.className = className;
-}
-function actionParams(button) {
-  const params = new URLSearchParams();
-  params.set('game', button.dataset.game);
-  const pane = button.closest('[data-game-pane]');
-  if (pane) {
-    if (pane.querySelector('[data-position-enable]')?.checked) {
-      params.set('positionCounts', Array.from(pane.querySelectorAll('[data-position-count]'), input => input.value).join(','));
-      params.set('combinationMode', pane.querySelector('[data-combination-mode]').value);
-    }
-    pane.querySelectorAll('[data-action-param]').forEach((input) => {
-      if (input.value !== '') {
-        params.set(input.dataset.actionParam, input.value);
-      }
-    });
-  }
-  return params;
-}
-document.querySelectorAll('[data-game-pane]').forEach(pane => {
-  const enabled = pane.querySelector('[data-position-enable]');
-  if (!enabled) return;
-  const fields = Array.from(pane.querySelectorAll('[data-position-count]'));
-  const mode = pane.querySelector('[data-combination-mode]');
-  const update = () => {
-    fields.forEach(input => input.disabled = !enabled.checked);
-    mode.disabled = !enabled.checked;
-    const product = fields.reduce((total,input) => total * Number(input.value),1);
-    const count = Number(pane.querySelector('[data-action-param="count"]').value);
-    const generated = mode.value === 'full' ? product : Math.min(count,product);
-    pane.querySelector('[data-combination-preview]').textContent = !enabled.checked ? '启用后按各位评分取候选号码。' : `组合池 ${product} 注，预计生成 ${generated} 注，模拟投入 ${generated*2} 元` + (mode.value === 'full' && product > 1000 ? '；超过1000注上限，请缩小数量' : mode.value === 'top' && count > product ? '；候选数量超过组合池，请减小候选数量' : '');
-  };
-  pane.addEventListener('input',update); pane.addEventListener('change',update); update();
-});
-
-gameActionTabs.forEach((tab) => {
-  tab.addEventListener('click', () => {
-    const game = tab.dataset.gameTab;
-    gameActionTabs.forEach((item) => item.classList.toggle('active', item === tab));
-    gameActionPanes.forEach((pane) => pane.classList.toggle('active', pane.dataset.gamePane === game));
-  });
-});
-clearActionOutput.addEventListener('click', () => {
-  actionLog.hidden = true;
-  actionOutput.textContent = '';
-  actionSummary.textContent = '';
-  actionDetails.open = false;
-  progressPanel.hidden = true;
-  refreshDashboardData.hidden = true;
-});
-function refreshDashboardPage() {
-  const nextUrl = new URL(window.location.href);
-  nextUrl.searchParams.set('_ts', String(Date.now()));
-  window.location.replace(nextUrl.toString());
-}
-refreshDashboardData.addEventListener('click', refreshDashboardPage);
-recommendationBatches.forEach((batch) => {
-  const label = batch.querySelector('.batch-toggle-text');
-  if (!label) {
-    return;
-  }
-  const updateLabel = () => {
-    label.textContent = batch.open ? '收起明细' : '展开明细';
-  };
-  updateLabel();
-  batch.addEventListener('toggle', updateLabel);
-});
-if (llmConfigForm) {
-  let llmBusy = false;
-  async function llmRequest(action) {
-    if (llmBusy) return;
-    llmBusy = true;
-    const buttons = document.querySelectorAll('[data-llm-action], #llm-config-form button');
-    buttons.forEach(button => button.disabled = true);
-    configSaveStatus.textContent = action === 'save' ? '正在保存…' : '正在请求，请稍候…';
-    try {
-      const response = await fetch(action === 'save' ? '/api/config' : `/api/llm/${action}`, {
-        method: 'POST', body: new URLSearchParams(new FormData(llmConfigForm))
-      });
-      const result = await response.json();
-      if (!response.ok || !result.ok) throw new Error(result.error || '请求失败');
-      if (action === 'models') {
-        const list = document.getElementById('llm-model-list');
-        list.replaceChildren();
-        result.models.forEach(id => { const option = document.createElement('option'); option.value = id; list.appendChild(option); });
-        configSaveStatus.textContent = `已获取 ${result.models.length} 个模型，请选择或手动填写`;
-      } else if (action === 'summary') {
-        document.getElementById('ai-summary-content').textContent = `生成时间：${result.report.created_at}；模型：${result.report.model}\n${result.report.content}`;
-        configSaveStatus.textContent = '报告已生成并保存';
-      } else configSaveStatus.textContent = action === 'save' ? '配置已保存' : '连接成功：模型文本请求成功';
-    } catch (error) { configSaveStatus.textContent = error.message; }
-    finally { llmBusy = false; buttons.forEach(button => button.disabled = false); }
-  }
-  llmConfigForm.addEventListener('submit', event => { event.preventDefault(); llmRequest('save'); });
-  document.querySelectorAll('[data-llm-action]').forEach(button => button.addEventListener('click', () => llmRequest(button.dataset.llmAction)));
-  ['llm_base_url','llm_api_key'].forEach(name => llmConfigForm.elements[name].addEventListener('input', () => {
-    document.getElementById('llm-model-list').replaceChildren();
-    configSaveStatus.textContent = '连接配置已修改，请重新获取模型或测试连接';
-  }));
-}
-
-document.querySelectorAll('[data-export]').forEach((button) => {
-  button.addEventListener('click', async () => {
-    const format = button.dataset.export;
-    const response = await fetch(`/api/export?format=${format}`);
-    const result = await response.json();
-    exportStatus.textContent = result.ok ? `已导出：${result.path}` : `导出失败：${result.error || ''}`;
-  });
-});
-function formatSeconds(value) {
-  if (value === null || value === undefined) {
-    return '计算中';
-  }
-  const seconds = Math.max(0, Number(value) || 0);
-  if (seconds < 60) {
-    return `${seconds}秒`;
-  }
-  const minutes = Math.floor(seconds / 60);
-  const rest = seconds % 60;
-  return `${minutes}分${rest}秒`;
-}
-function renderJobProgress(job) {
-  progressPanel.hidden = false;
-  progressStage.textContent = `${job.stage_label || '执行中'} (${job.stage_index || 0}/${job.stage_total || 1})`;
-  actionProgress.value = job.progress_percent || 0;
-  progressElapsed.textContent = `已用时间：${formatSeconds(job.elapsed_seconds)}`;
-  progressRemaining.textContent = `预计剩余：${formatSeconds(job.estimated_remaining_seconds)}`;
-  actionOutput.textContent = [
-    `$ ${job.command || ''}`,
-    `exit_code: ${job.exit_code === null || job.exit_code === undefined ? '运行中' : job.exit_code}`,
-    job.output || '(no output)',
-  ].join('\\n');
-}
-async function pollActionJob(jobId, button) {
-  while (true) {
-    const response = await fetch(`/api/jobs/${jobId}`);
-    const job = await response.json();
-    renderJobProgress(job);
-    if (job.status === 'completed' || job.status === 'failed') {
-      setActionState(job.status === 'completed' ? '完成' : '失败', job.status === 'completed' ? 'ok' : 'error');
-      actionSummary.textContent = job.status === 'completed' ? `${button.textContent}完成` : `${button.textContent}失败`;
-      actionDetails.open = job.status !== 'completed';
-      refreshDashboardAfterJob(job);
-      return job;
-    }
-    await new Promise((resolve) => setTimeout(resolve, 1000));
-  }
-}
-function watchActionJob(jobId, button) {
-  if (!window.EventSource) {
-    return pollActionJob(jobId, button);
-  }
-  return new Promise((resolve, reject) => {
-    const source = new EventSource(`/api/jobs/${jobId}/events`);
-    source.onmessage = (event) => {
-      const job = JSON.parse(event.data);
-      renderJobProgress(job);
-      if (job.status === 'completed' || job.status === 'failed') {
-        source.close();
-        setActionState(job.status === 'completed' ? '完成' : '失败', job.status === 'completed' ? 'ok' : 'error');
-        actionSummary.textContent = job.status === 'completed' ? `${button.textContent}完成` : `${button.textContent}失败`;
-        actionDetails.open = job.status !== 'completed';
-        refreshDashboardAfterJob(job);
-        resolve(job);
-      }
-    };
-    source.onerror = () => {
-      source.close();
-      pollActionJob(jobId, button).then(resolve).catch(reject);
-    };
-  });
-}
-function refreshDashboardAfterJob(job) {
-  if (job.status !== 'completed') {
-    return;
-  }
-  actionSummary.textContent = `${actionSummary.textContent}，数据已写入，点“刷新页面数据”查看最新总览和推荐历史`;
-  refreshDashboardData.hidden = false;
-}
-actionButtons.forEach((button) => {
-  button.addEventListener('click', async () => {
-    if (actionInFlight) {
-      return;
-    }
-    actionInFlight = true;
-    const action = button.dataset.action;
-    const params = actionParams(button);
-    actionButtons.forEach((item) => { item.disabled = true; });
-    actionLog.hidden = false;
-    actionDetails.open = true;
-    progressPanel.hidden = false;
-    actionProgress.value = 1;
-    progressStage.textContent = '准备执行';
-    progressElapsed.textContent = '已用时间：0秒';
-    progressRemaining.textContent = '预计剩余：计算中';
-    setActionState('执行中', 'running');
-    actionSummary.textContent = `${button.textContent} ...`;
-    actionOutput.textContent = actionSummary.textContent;
-    refreshDashboardData.hidden = true;
-    try {
-      const response = await fetch(`/api/jobs/${action}?${params.toString()}`, { method: 'POST' });
-      const job = await response.json();
-      renderJobProgress(job);
-      if (!response.ok && job.status !== 'running') {
-        throw new Error(job.output || '任务启动失败');
-      }
-      await watchActionJob(job.job_id, button);
-    } catch (error) {
-      setActionState('失败', 'error');
-      actionOutput.textContent = String(error);
-    } finally {
-      actionInFlight = false;
-      actionButtons.forEach((item) => { item.disabled = false; });
-    }
-  });
-});
-""",
-    ]).strip()
+    from lottery_sim.dashboard_layout import asset
+    return asset("jobs.js")

@@ -58,6 +58,8 @@ $pyinstallerArgs = @(
     $AppName,
     "--paths",
     "src",
+    "--add-data",
+    "src/lottery_sim/web;lottery_sim/web",
     "--collect-submodules",
     "fastapi",
     "--collect-submodules",

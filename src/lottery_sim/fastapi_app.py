@@ -247,6 +247,7 @@ def _parse_form_body(body: bytes) -> dict:
 
 
 def _render_login_page(error: str = "") -> str:
+    from lottery_sim.dashboard_layout import LOGO, _ticket_pattern
     error_html = f"<p class=\"login-error\">{_html_escape(error)}</p>" if error else ""
     return f"""
 <!doctype html>
@@ -258,13 +259,13 @@ def _render_login_page(error: str = "") -> str:
 <style>
 :root {{
   color-scheme: light;
-  --bg: #f4f6f8;
+  --bg: #faf7f4;
   --panel: #ffffff;
-  --text: #172033;
-  --muted: #667085;
-  --line: #d7dde5;
-  --blue: #1d4ed8;
-  --blue-hover: #1e40af;
+  --text: #281e22;
+  --muted: #736569;
+  --line: #e9deda;
+  --accent: #ce2d26;
+  --accent-hover: #b21e21;
   --green: #16835f;
   --red: #b42318;
 }}
@@ -287,21 +288,16 @@ body {{
   align-content: center;
   gap: 22px;
   padding: 54px;
-  background: #172033;
-  color: #f8fafc;
+  position: relative;
+  overflow: hidden;
+  isolation: isolate;
+  background: radial-gradient(ellipse at 90% 6%, #f66535 0, transparent 48%),
+    linear-gradient(148deg, #9f121d, #d62920 55%, #ac1420);
+  color: #fff;
 }}
-.brand-lockup {{ display: grid; gap: 12px; }}
-.brand-mark {{
-  width: 46px;
-  height: 46px;
-  display: grid;
-  place-items: center;
-  border: 1px solid rgba(255,255,255,.28);
-  border-radius: 8px;
-  background: rgba(255,255,255,.08);
-  font-size: 22px;
-  font-weight: 700;
-}}
+.login-aside .engraving {{ position: absolute; inset: 0; width: 100%; height: 100%; opacity: .65; z-index: -1; }}
+.brand-lockup {{ display: grid; gap: 16px; }}
+.brand-symbol {{ width: 48px; height: 48px; padding: 6px; color: var(--accent); background: #fffbf2; border-radius: 14px; }}
 .brand-lockup h1 {{
   margin: 0;
   font-size: 30px;
@@ -311,7 +307,7 @@ body {{
 .brand-lockup p {{
   margin: 0;
   max-width: 440px;
-  color: #cbd5e1;
+  color: #fff0df;
   line-height: 1.7;
   font-size: 15px;
 }}
@@ -321,7 +317,7 @@ body {{
   margin: 0;
   padding: 0;
   list-style: none;
-  color: #e2e8f0;
+  color: #fff9ed;
   font-size: 14px;
 }}
 .login-points li {{
@@ -335,7 +331,7 @@ body {{
   height: 7px;
   flex: 0 0 auto;
   border-radius: 50%;
-  background: #34d399;
+  background: #ffdb90;
 }}
 .login-main {{
   min-height: 100vh;
@@ -350,8 +346,8 @@ body {{
   padding: 30px;
   background: var(--panel);
   border: 1px solid var(--line);
-  border-radius: 8px;
-  box-shadow: 0 18px 45px rgba(16, 24, 40, .10);
+  border-radius: 18px;
+  box-shadow: 0 15px 42px #6129100b;
 }}
 .login-card header {{ display: grid; gap: 6px; }}
 .login-card h2 {{
@@ -369,22 +365,22 @@ body {{
 .field {{
   display: grid;
   gap: 7px;
-  color: #344054;
+  color: #51454a;
   font-size: 14px;
 }}
 .field input {{
   width: 100%;
   height: 42px;
-  border: 1px solid #c8ced8;
-  border-radius: 6px;
+  border: 1px solid #e2d5d0;
+  border-radius: 10px;
   padding: 0 12px;
   color: var(--text);
   background: #fff;
   font-size: 15px;
 }}
 .field input:focus {{
-  border-color: var(--blue);
-  outline: 3px solid rgba(29, 78, 216, .14);
+  border-color: var(--accent);
+  outline: 3px solid rgba(204, 47, 30, .14);
 }}
 .login-actions {{
   display: grid;
@@ -394,14 +390,14 @@ body {{
 .login-button {{
   height: 42px;
   border: 0;
-  border-radius: 6px;
-  background: var(--blue);
+  border-radius: 10px;
+  background: var(--accent);
   color: #fff;
   font-size: 15px;
   font-weight: 700;
   cursor: pointer;
 }}
-.login-button:hover {{ background: var(--blue-hover); }}
+.login-button:hover {{ background: var(--accent-hover); }}
 .auth-switch {{
   margin: 0;
   color: var(--muted);
@@ -409,19 +405,19 @@ body {{
   font-size: 14px;
 }}
 .register-link {{
-  color: var(--blue);
+  color: var(--accent);
   font-weight: 700;
   text-decoration: none;
 }}
 .register-link:hover {{
-  color: var(--blue-hover);
+  color: var(--accent-hover);
   text-decoration: underline;
 }}
 .login-error {{
   margin: 0;
   padding: 10px 12px;
   border: 1px solid #f3b8ae;
-  border-radius: 6px;
+  border-radius: 10px;
   background: #fff4f2;
   color: var(--red);
   font-size: 14px;
@@ -445,15 +441,16 @@ body {{
 <body>
 <main class="login-shell">
 <section class="login-aside" aria-label="系统信息">
+  {_ticket_pattern()}
   <div class="brand-lockup">
-    <div class="brand-mark">彩</div>
+    {LOGO}
     <h1>彩票模拟分析系统</h1>
-    <p>多用户服务模式已启用。开奖基础数据共享，推荐记录、报告、模型和配置按账号隔离。</p>
+    <p>个人推荐、历史记录与模型配置按账号独立保存。</p>
   </div>
   <ul class="login-points">
-    <li>个人工作区独立保存</li>
-    <li>后台任务按账号隔离</li>
-    <li>适合 Docker 或局域网部署</li>
+    <li>选好彩种，一键生成候选号码</li>
+    <li>开奖后逐组核验，保留每次记录</li>
+    <li>查看历史分析与报告</li>
   </ul>
 </section>
 <section class="login-main" aria-label="登录表单">
@@ -495,14 +492,16 @@ def _render_register_page(error: str = "") -> str:
 
 
 def _inject_user_bar(page: str, username: str) -> str:
+    from lottery_sim.dashboard_layout import icon
+    name = _html_escape(username)
     bar = f"""
-<div style="position:sticky;top:0;z-index:20;display:flex;justify-content:flex-end;gap:10px;align-items:center;padding:8px 18px;background:#ffffff;border-bottom:1px solid #d6dae1;font-family:Arial,Microsoft YaHei,sans-serif;">
-<span>{_html_escape(username)}</span>
-<form method="post" action="/logout" style="margin:0;">
-<button type="submit" style="height:30px;border:1px solid #c8ced8;border-radius:6px;background:#fff;color:#111827;cursor:pointer;">退出登录</button>
+<form method="post" action="/logout" data-account="{name}">
+  <span title="{name}">{name}</span>
+  <button type="submit" aria-label="退出登录" title="退出登录">{icon("logout")}</button>
 </form>
-</div>
 """.strip()
+    if "<!--account-->" in page:
+        return page.replace("<!--account-->", bar, 1)
     if "<body>" in page:
         return page.replace("<body>", f"<body>\n{bar}", 1)
     return f"{bar}\n{page}"
